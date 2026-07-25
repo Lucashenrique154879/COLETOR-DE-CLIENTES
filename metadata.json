@@ -1,0 +1,6 @@
+{
+  "name": "LeadMap WhatsApp - Extrator Google Maps & Automação",
+  "description": "Extrator de leads do Google Maps com Extensão do Chrome, gestão de CRM e automação de mensagens personalizadas via WhatsApp Web usando IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
