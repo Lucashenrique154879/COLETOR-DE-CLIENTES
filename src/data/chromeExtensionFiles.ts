@@ -62,7 +62,8 @@ export function getChromeExtensionFiles(backendUrl: string): ChromeExtensionFile
   window.__LEADMAP_EXTRACTOR_LOADED__ = true;
 
   const CONFIG = {
-    backendUrl: localStorage.getItem('leadmap_backend_url') || '${currentUrl}',
+    backendUrl: '${currentUrl}',
+    apiKey: '',
     extractedCount: 0,
     isGoogleSearch: window.location.href.includes('/search'),
     isGoogleMaps: window.location.href.includes('/maps') || window.location.hostname.startsWith('maps')
@@ -146,7 +147,15 @@ export function getChromeExtensionFiles(backendUrl: string): ChromeExtensionFile
       queryText = urlParams.get('q') || '';
     }
 
-    infoEl.innerHTML = \`🎯 <strong>\${pageType}</strong>: "\${queryText || 'Página Aberta'}"\`;
+    infoEl.textContent = \`🎯 \${pageType}: "\${queryText || 'Página Aberta'}"\`;
+  }
+
+  // Backend URL and token come from extension storage, never from the host page
+  async function loadConfig() {
+    if (!(window.chrome && chrome.storage && chrome.storage.local)) return;
+    const stored = await chrome.storage.local.get(['backendUrl', 'apiKey']);
+    if (stored.backendUrl) CONFIG.backendUrl = stored.backendUrl;
+    if (stored.apiKey) CONFIG.apiKey = stored.apiKey;
   }
 
   async function checkBackendHealth() {
@@ -379,7 +388,9 @@ export function getChromeExtensionFiles(backendUrl: string): ChromeExtensionFile
     try {
       const resp = await fetch(\`\${CONFIG.backendUrl}/api/leads\`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: CONFIG.apiKey
+          ? { 'Content-Type': 'application/json', 'X-Api-Key': CONFIG.apiKey }
+          : { 'Content-Type': 'application/json' },
         body: JSON.stringify(lead)
       });
 
@@ -407,7 +418,8 @@ export function getChromeExtensionFiles(backendUrl: string): ChromeExtensionFile
   }
 
   // Initialize widget
-  setTimeout(() => {
+  setTimeout(async () => {
+    await loadConfig();
     injectLeadMapWidget();
   }, 1500);
 })();
@@ -478,6 +490,8 @@ function getChromeExtensionFilesHelperPopupHtml(currentUrl: string): string {
       <div class="config-box">
         <label>URL do Painel Backend CRM:</label>
         <input type="text" id="backend-url-input" value="${currentUrl}" />
+        <label>Token de API (LEADMAP_API_TOKEN):</label>
+        <input type="password" id="api-key-input" placeholder="Token do painel CRM" />
         <button id="save-config-btn" class="btn-sm">Salvar Conexão</button>
       </div>
 
@@ -509,19 +523,23 @@ function getChromeExtensionFilesHelperPopupHtml(currentUrl: string): string {
 function getChromeExtensionFilesHelperPopupJs(currentUrl: string): string {
   return `document.addEventListener('DOMContentLoaded', () => {
   const urlInput = document.getElementById('backend-url-input');
+  const apiKeyInput = document.getElementById('api-key-input');
   const saveBtn = document.getElementById('save-config-btn');
   const openMapsBtn = document.getElementById('open-maps-btn');
   const openPanelBtn = document.getElementById('open-panel-btn');
 
-  chrome.storage.local.get(['backendUrl'], (result) => {
+  chrome.storage.local.get(['backendUrl', 'apiKey'], (result) => {
     if (result.backendUrl) {
       urlInput.value = result.backendUrl;
+    }
+    if (result.apiKey) {
+      apiKeyInput.value = result.apiKey;
     }
   });
 
   saveBtn.addEventListener('click', () => {
     const val = urlInput.value.trim();
-    chrome.storage.local.set({ backendUrl: val }, () => {
+    chrome.storage.local.set({ backendUrl: val, apiKey: apiKeyInput.value.trim() }, () => {
       alert('Configuração de conexão salva com sucesso!');
     });
   });
