@@ -4,7 +4,7 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { INITIAL_LEADS, INITIAL_TEMPLATES } from './src/data/initialData.js';
-import { Lead } from './src/types.js';
+import { Lead, LeadStatus } from './src/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,11 +12,89 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: '10mb' }));
+app.disable('x-powered-by');
+app.use(express.json({ limit: '2mb' }));
 
 // In-memory data storage for leads and templates
+const MAX_LEADS = 20000;
+const MAX_BATCH_SIZE = 500;
 let leadsStore: Lead[] = [...INITIAL_LEADS];
 let templatesStore = [...INITIAL_TEMPLATES];
+
+const API_TOKEN = process.env.LEADMAP_API_TOKEN || '';
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+// Truncate and coerce untrusted input to a bounded string
+function str(value: unknown, maxLength: number, fallback = ''): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxLength) : fallback;
+}
+
+const LEAD_STATUSES: LeadStatus[] = ['novo', 'contactado', 'em_negociacao', 'fechado', 'nao_qualificado'];
+
+function leadStatus(value: unknown, fallback: LeadStatus = 'novo'): LeadStatus {
+  return LEAD_STATUSES.includes(value as LeadStatus) ? (value as LeadStatus) : fallback;
+}
+
+function num(value: unknown, min: number, max: number, fallback: number): number {
+  const parsed = typeof value === 'number' ? value : parseFloat(String(value));
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
+
+// Cross-origin access is opt-in through ALLOWED_ORIGINS; everything else is same-origin only.
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    if (!ALLOWED_ORIGINS.includes(origin)) {
+      return res.status(403).json({ error: 'Origem não autorizada' });
+    }
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Api-Key');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    if (req.method === 'OPTIONS') return res.sendStatus(204);
+  }
+  next();
+});
+
+// Requests that do not originate from the dashboard itself must present the shared token.
+app.use('/api', (req, res, next) => {
+  if (req.path === '/health') return next();
+
+  const origin = req.headers.origin;
+  const isSameOrigin = !origin || origin === `${req.protocol}://${req.headers.host}`;
+  if (isSameOrigin) return next();
+
+  if (!API_TOKEN) {
+    return res.status(503).json({ error: 'LEADMAP_API_TOKEN não configurado no servidor.' });
+  }
+  if (req.headers['x-api-key'] !== API_TOKEN) {
+    return res.status(401).json({ error: 'Credenciais inválidas' });
+  }
+  next();
+});
+
+// Basic in-memory rate limiting for the costly AI endpoints
+const aiCallTimestamps = new Map<string, number[]>();
+const AI_WINDOW_MS = 60_000;
+const AI_MAX_CALLS = 20;
+
+function aiRateLimit(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const recent = (aiCallTimestamps.get(key) || []).filter((t) => now - t < AI_WINDOW_MS);
+  if (recent.length >= AI_MAX_CALLS) {
+    return res.status(429).json({ error: 'Muitas requisições de IA. Tente novamente em instantes.' });
+  }
+  recent.push(now);
+  aiCallTimestamps.set(key, recent);
+  next();
+}
 
 // Initialize Gemini AI Client (Server-side)
 const ai = new GoogleGenAI({
@@ -98,39 +176,46 @@ app.get('/api/leads', (req, res) => {
 
 // 3. Create or receive single lead (from Chrome extension or dashboard)
 app.post('/api/leads', (req, res) => {
-  const body = req.body;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
 
-  if (!body.name) {
+  if (!str(body.name, 200)) {
     return res.status(400).json({ error: 'Nome do estabelecimento é obrigatório' });
   }
 
-  const rawPhone = (body.phone || '').replace(/\D/g, '');
-  
+  if (leadsStore.length >= MAX_LEADS) {
+    return res.status(507).json({ error: 'Limite de leads armazenados atingido.' });
+  }
+
+  const rawPhone = str(body.phone, 40).replace(/\D/g, '');
+
   // Check duplicate
+  const name = str(body.name, 200);
+  const city = str(body.city, 100, 'São Paulo');
+  const website = str(body.website, 500);
   const existingIndex = leadsStore.findIndex(
-    (l) => (rawPhone && l.rawPhone === rawPhone) || (l.name.toLowerCase() === body.name.toLowerCase() && l.city === (body.city || ''))
+    (l) => (rawPhone && l.rawPhone === rawPhone) || (l.name.toLowerCase() === name.toLowerCase() && l.city === city)
   );
 
-  const formattedPhone = formatPhone(body.phone || '');
+  const formattedPhone = formatPhone(str(body.phone, 40));
 
   const newLead: Lead = {
-    id: body.id || `lead-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-    name: body.name,
-    category: body.category || 'Comércio Local',
-    phone: formattedPhone || body.phone || '',
-    rawPhone: rawPhone || body.rawPhone || '',
-    address: body.address || 'Endereço registrado no Google Maps',
-    city: body.city || 'São Paulo',
-    state: body.state || 'SP',
-    rating: typeof body.rating === 'number' ? body.rating : parseFloat(body.rating) || 4.7,
-    reviewCount: typeof body.reviewCount === 'number' ? body.reviewCount : parseInt(body.reviewCount) || 15,
-    website: body.website || '',
-    hasWebsite: !!(body.website && body.website.trim().length > 3),
-    mapUrl: body.mapUrl || '',
-    status: body.status || 'novo',
-    notes: body.notes || 'Capturado via Extensão Chrome',
+    id: str(body.id, 100) || `lead-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    name,
+    category: str(body.category, 100, 'Comércio Local'),
+    phone: formattedPhone || str(body.phone, 40),
+    rawPhone: rawPhone || str(body.rawPhone, 40).replace(/\D/g, ''),
+    address: str(body.address, 300, 'Endereço registrado no Google Maps'),
+    city,
+    state: str(body.state, 50, 'SP'),
+    rating: num(body.rating, 0, 5, 4.7),
+    reviewCount: Math.floor(num(body.reviewCount, 0, 1_000_000, 15)),
+    website,
+    hasWebsite: website.length > 3,
+    mapUrl: str(body.mapUrl, 1000),
+    status: leadStatus(body.status),
+    notes: str(body.notes, 2000, 'Capturado via Extensão Chrome'),
     capturedAt: new Date().toISOString(),
-    tags: body.tags || ['Google Maps']
+    tags: Array.isArray(body.tags) ? body.tags.slice(0, 20).map((t: unknown) => str(t, 50)).filter(Boolean) : ['Google Maps']
   };
 
   if (existingIndex >= 0) {
@@ -150,36 +235,44 @@ app.post('/api/leads', (req, res) => {
 
 // 4. Batch add leads
 app.post('/api/leads/batch', (req, res) => {
-  const { leads } = req.body;
+  const { leads } = req.body || {};
   if (!Array.isArray(leads)) {
     return res.status(400).json({ error: 'Formato inválido. Esperava array de leads.' });
+  }
+  if (leads.length > MAX_BATCH_SIZE) {
+    return res.status(413).json({ error: `Lote muito grande (máximo ${MAX_BATCH_SIZE} leads).` });
   }
 
   let addedCount = 0;
   let updatedCount = 0;
 
-  leads.forEach((item) => {
-    const rawPhone = (item.phone || '').replace(/\D/g, '');
+  leads.forEach((raw) => {
+    const item = raw && typeof raw === 'object' ? raw : {};
+    const name = str(item.name, 200);
+    if (!name || leadsStore.length >= MAX_LEADS) return;
+
+    const rawPhone = str(item.phone, 40).replace(/\D/g, '');
+    const website = str(item.website, 500);
     const existingIndex = leadsStore.findIndex(
-      (l) => (rawPhone && l.rawPhone === rawPhone) || l.name.toLowerCase() === (item.name || '').toLowerCase()
+      (l) => (rawPhone && l.rawPhone === rawPhone) || l.name.toLowerCase() === name.toLowerCase()
     );
 
     const leadObj: Lead = {
-      id: item.id || `lead-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
-      name: item.name,
-      category: item.category || 'Comércio Local',
-      phone: formatPhone(item.phone || ''),
+      id: str(item.id, 100) || `lead-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      name,
+      category: str(item.category, 100, 'Comércio Local'),
+      phone: formatPhone(str(item.phone, 40)),
       rawPhone: rawPhone,
-      address: item.address || 'Endereço no Google Maps',
-      city: item.city || 'São Paulo',
-      state: item.state || 'SP',
-      rating: parseFloat(item.rating) || 4.5,
-      reviewCount: parseInt(item.reviewCount) || 20,
-      website: item.website || '',
-      hasWebsite: !!(item.website && item.website.trim().length > 3),
-      mapUrl: item.mapUrl || '',
+      address: str(item.address, 300, 'Endereço no Google Maps'),
+      city: str(item.city, 100, 'São Paulo'),
+      state: str(item.state, 50, 'SP'),
+      rating: num(item.rating, 0, 5, 4.5),
+      reviewCount: Math.floor(num(item.reviewCount, 0, 1_000_000, 20)),
+      website,
+      hasWebsite: website.length > 3,
+      mapUrl: str(item.mapUrl, 1000),
       status: 'novo',
-      notes: item.notes || 'Batch Import Google Maps',
+      notes: str(item.notes, 2000, 'Batch Import Google Maps'),
       capturedAt: new Date().toISOString(),
       tags: ['Google Maps', 'Batch']
     };
@@ -205,9 +298,28 @@ app.put('/api/leads/:id', (req, res) => {
     return res.status(404).json({ error: 'Lead não encontrado' });
   }
 
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const current = leadsStore[index];
+  const website = body.website === undefined ? current.website : str(body.website, 500);
+
   leadsStore[index] = {
-    ...leadsStore[index],
-    ...req.body,
+    ...current,
+    name: body.name === undefined ? current.name : str(body.name, 200, current.name),
+    category: body.category === undefined ? current.category : str(body.category, 100, current.category),
+    phone: body.phone === undefined ? current.phone : formatPhone(str(body.phone, 40)),
+    rawPhone: body.phone === undefined ? current.rawPhone : str(body.phone, 40).replace(/\D/g, ''),
+    address: body.address === undefined ? current.address : str(body.address, 300, current.address),
+    city: body.city === undefined ? current.city : str(body.city, 100, current.city),
+    state: body.state === undefined ? current.state : str(body.state, 50, current.state),
+    rating: body.rating === undefined ? current.rating : num(body.rating, 0, 5, current.rating),
+    reviewCount:
+      body.reviewCount === undefined ? current.reviewCount : Math.floor(num(body.reviewCount, 0, 1_000_000, current.reviewCount)),
+    website,
+    hasWebsite: website.length > 3,
+    mapUrl: body.mapUrl === undefined ? current.mapUrl : str(body.mapUrl, 1000),
+    status: body.status === undefined ? current.status : leadStatus(body.status, current.status),
+    notes: body.notes === undefined ? current.notes : str(body.notes, 2000, current.notes),
+    tags: Array.isArray(body.tags) ? body.tags.slice(0, 20).map((t: unknown) => str(t, 50)).filter(Boolean) : current.tags,
     id // preserve id
   };
 
@@ -229,7 +341,7 @@ app.delete('/api/leads/:id', (req, res) => {
 
 // 7. Bulk Delete
 app.post('/api/leads/bulk-delete', (req, res) => {
-  const { ids } = req.body;
+  const { ids } = req.body || {};
   if (!Array.isArray(ids)) {
     return res.status(400).json({ error: 'ids deve ser um array' });
   }
@@ -239,13 +351,28 @@ app.post('/api/leads/bulk-delete', (req, res) => {
 });
 
 // 8. Generate Gemini AI Personalized Message for WhatsApp
-app.post('/api/generate-message', async (req, res) => {
+app.post('/api/generate-message', aiRateLimit, async (req, res) => {
   try {
-    const { lead, objective, tone, customInstructions } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawLead = body.lead && typeof body.lead === 'object' ? body.lead : {};
 
-    if (!lead || !lead.name) {
+    if (!str(rawLead.name, 200)) {
       return res.status(400).json({ error: 'Dados do lead incompletos.' });
     }
+
+    const lead = {
+      name: str(rawLead.name, 200),
+      category: str(rawLead.category, 100, 'Empresa Local'),
+      city: str(rawLead.city, 100, 'Região Local'),
+      state: str(rawLead.state, 50),
+      rating: num(rawLead.rating, 0, 5, 4.8),
+      reviewCount: Math.floor(num(rawLead.reviewCount, 0, 1_000_000, 30)),
+      website: str(rawLead.website, 500),
+      hasWebsite: !!rawLead.hasWebsite
+    };
+    const objective = str(body.objective, 500);
+    const tone = str(body.tone, 100);
+    const customInstructions = str(body.customInstructions, 1000);
 
     const prompt = `
 Você é um especialista em vendas B2B e copywriting para WhatsApp em português do Brasil.
@@ -291,21 +418,33 @@ Retorne APENAS o texto da mensagem final pronto para copiar e enviar no WhatsApp
       success: true,
       message: generatedText
     });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Erro ao gerar mensagem com Gemini:', error);
     res.status(500).json({
-      error: 'Erro ao conectar com a inteligência artificial Gemini.',
-      details: error.message
+      error: 'Erro ao conectar com a inteligência artificial Gemini.'
     });
   }
 });
 
 // 8.5 AI Lead Intelligence Analysis Endpoint
-app.post('/api/ai-lead-intelligence', async (req, res) => {
-  const { lead } = req.body || {};
-  if (!lead || !lead.name) {
+app.post('/api/ai-lead-intelligence', aiRateLimit, async (req, res) => {
+  const rawLead = req.body && typeof req.body.lead === 'object' && req.body.lead ? req.body.lead : {};
+  if (!str(rawLead.name, 200)) {
     return res.status(400).json({ error: 'Dados do lead são obrigatórios.' });
   }
+
+  const lead = {
+    id: str(rawLead.id, 100),
+    name: str(rawLead.name, 200),
+    category: str(rawLead.category, 100, 'Empresa Local'),
+    city: str(rawLead.city, 100, 'São Paulo'),
+    state: str(rawLead.state, 50, 'SP'),
+    rating: num(rawLead.rating, 0, 5, 4.5),
+    reviewCount: Math.floor(num(rawLead.reviewCount, 0, 1_000_000, 20)),
+    website: str(rawLead.website, 500),
+    hasWebsite: !!rawLead.hasWebsite,
+    notes: str(rawLead.notes, 2000)
+  };
 
   try {
     const prompt = `
@@ -358,7 +497,7 @@ Forneça a análise estritamente em formato JSON válido, sem trechos em markdow
     }
 
     res.json({ success: true, insight });
-  } catch (error: any) {
+  } catch (error) {
     console.error('Erro na análise de inteligência do lead:', error);
     // Fallback default insight if AI error
     const fallbackInsight = {
@@ -383,13 +522,15 @@ Forneça a análise estritamente em formato JSON válido, sem trechos em markdow
 
 // 9. Simulator Endpoint for in-dashboard Google Maps Prospecting
 app.post('/api/simulate-scrape', (req, res) => {
-  const { query, city, quantity = 5 } = req.body;
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const query = str(body.query, 100);
+  const quantity = body.quantity === undefined ? 5 : body.quantity;
 
   if (!query) {
     return res.status(400).json({ error: 'Termo de busca obrigatório (ex: Dentistas, Barbearias).' });
   }
 
-  const targetCity = city || 'São Paulo';
+  const targetCity = str(body.city, 100, 'São Paulo');
   const targetQty = Math.min(Math.max(parseInt(quantity) || 5, 1), 15);
 
   const mockCategories: Record<string, string[]> = {
