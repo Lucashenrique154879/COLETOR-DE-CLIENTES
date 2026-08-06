@@ -12,7 +12,14 @@ import { ChromeExtensionCenter } from './components/ChromeExtensionCenter';
 import { TemplateManager } from './components/TemplateManager';
 import { NewLeadModal } from './components/NewLeadModal';
 import { AiLeadIntelligenceModal } from './components/AiLeadIntelligenceModal';
-import { CheckCircle2, MessageSquare, Sparkles, MapPin, Download } from 'lucide-react';
+import { apiRequest, errorMessage, postJson, putJson } from './lib/api';
+import { AlertTriangle, CheckCircle2, MessageSquare, Sparkles, MapPin, Download } from 'lucide-react';
+
+type ToastVariant = 'success' | 'error';
+
+interface LeadsResponse {
+  leads?: Lead[];
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<'crm' | 'kanban' | 'extractor' | 'whatsapp' | 'extension' | 'templates'>('crm');
@@ -22,7 +29,7 @@ export default function App() {
   const [selectedLeadForIntelligence, setSelectedLeadForIntelligence] = useState<Lead | null>(null);
   const [selectedLeadIds, setSelectedLeadIds] = useState<string[]>([]);
   const [isNewLeadModalOpen, setIsNewLeadModalOpen] = useState<boolean>(false);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; variant: ToastVariant } | null>(null);
 
   const backendUrl = typeof window !== 'undefined' ? window.location.origin : 'https://ais-dev-2msa2np3dfjre2nmge2xba-323340250010.us-east1.run.app';
 
@@ -33,97 +40,130 @@ export default function App() {
 
   const fetchLeads = async () => {
     try {
-      const resp = await fetch('/api/leads');
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.leads && Array.isArray(data.leads) && data.leads.length > 0) {
-          setLeads(data.leads);
-        } else {
-          setLeads(INITIAL_LEADS);
-        }
+      const data = await apiRequest<LeadsResponse>('/api/leads');
+      if (Array.isArray(data.leads) && data.leads.length > 0) {
+        setLeads(data.leads);
       } else {
         setLeads(INITIAL_LEADS);
       }
     } catch (err) {
       console.error('Falha ao carregar leads da API:', err);
       setLeads(INITIAL_LEADS);
+      showToast(
+        `Não foi possível carregar os leads do servidor (exibindo dados de demonstração): ${errorMessage(err)}`,
+        'error'
+      );
     }
   };
 
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3500);
+  const showToast = (msg: string, variant: ToastVariant = 'success') => {
+    setToast({ message: msg, variant });
+    setTimeout(() => setToast(null), variant === 'error' ? 6000 : 3500);
+  };
+
+  /**
+   * Applies an optimistic update, reverting it and surfacing the error when the
+   * server request fails.
+   */
+  const withRollback = async (
+    apply: (current: Lead[]) => Lead[],
+    request: () => Promise<unknown>,
+    successMessage: string,
+    failureMessage: string
+  ) => {
+    let previousLeads: Lead[] | null = null;
+    setLeads((prev) => {
+      previousLeads ??= prev;
+      return apply(prev);
+    });
+
+    try {
+      await request();
+      showToast(successMessage);
+    } catch (err) {
+      console.error(failureMessage, err);
+      if (previousLeads) setLeads(previousLeads);
+      showToast(`${failureMessage} ${errorMessage(err)}`, 'error');
+    }
   };
 
   const handleUpdateLeadStatus = async (leadId: string, status: LeadStatus) => {
-    // Optimistic UI update
-    setLeads((prev) =>
-      prev.map((l) => (l.id === leadId ? { ...l, status, lastContactedAt: new Date().toISOString() } : l))
-    );
+    const lastContactedAt = new Date().toISOString();
 
-    try {
-      await fetch(`/api/leads/${leadId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status, lastContactedAt: new Date().toISOString() })
-      });
-      showToast('Status do lead atualizado!');
-    } catch (err) {
-      console.error('Erro ao atualizar status:', err);
-    }
+    await withRollback(
+      (current) => current.map((l) => (l.id === leadId ? { ...l, status, lastContactedAt } : l)),
+      () => putJson(`/api/leads/${leadId}`, { status, lastContactedAt }),
+      'Status do lead atualizado!',
+      'Erro ao atualizar status:'
+    );
   };
 
   const handleSaveMessageToLead = async (leadId: string, message: string) => {
-    setLeads((prev) =>
-      prev.map((l) => (l.id === leadId ? { ...l, customMessage: message } : l))
+    await withRollback(
+      (current) => current.map((l) => (l.id === leadId ? { ...l, customMessage: message } : l)),
+      () => putJson(`/api/leads/${leadId}`, { customMessage: message }),
+      'Mensagem salva no lead com sucesso!',
+      'Erro ao salvar mensagem no lead:'
     );
-
-    try {
-      await fetch(`/api/leads/${leadId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customMessage: message })
-      });
-      showToast('Mensagem salva no lead com sucesso!');
-    } catch (err) {
-      console.error('Erro ao salvar mensagem:', err);
-    }
   };
 
   const handleDeleteLead = async (leadId: string) => {
-    setLeads((prev) => prev.filter((l) => l.id !== leadId));
+    const previousSelection = selectedLeadIds;
     setSelectedLeadIds((prev) => prev.filter((id) => id !== leadId));
 
-    try {
-      await fetch(`/api/leads/${leadId}`, { method: 'DELETE' });
-      showToast('Lead removido!');
-    } catch (err) {
-      console.error('Erro ao excluir lead:', err);
+    let failed = false;
+    await withRollback(
+      (current) => current.filter((l) => l.id !== leadId),
+      () => apiRequest(`/api/leads/${leadId}`, { method: 'DELETE' }).catch((err) => {
+        failed = true;
+        throw err;
+      }),
+      'Lead removido!',
+      'Erro ao excluir lead:'
+    );
+
+    if (failed) {
+      setSelectedLeadIds(previousSelection);
     }
   };
 
   const handleBulkDelete = async () => {
     if (selectedLeadIds.length === 0) return;
     const idsToDelete = [...selectedLeadIds];
-
-    setLeads((prev) => prev.filter((l) => !idsToDelete.includes(l.id)));
     setSelectedLeadIds([]);
 
-    try {
-      await fetch('/api/leads/bulk-delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: idsToDelete })
-      });
-      showToast(`${idsToDelete.length} leads excluídos.`);
-    } catch (err) {
-      console.error('Erro em exclusão em lote:', err);
+    let failed = false;
+    await withRollback(
+      (current) => current.filter((l) => !idsToDelete.includes(l.id)),
+      () => postJson('/api/leads/bulk-delete', { ids: idsToDelete }).catch((err) => {
+        failed = true;
+        throw err;
+      }),
+      `${idsToDelete.length} leads excluídos.`,
+      'Erro em exclusão em lote:'
+    );
+
+    if (failed) {
+      setSelectedLeadIds(idsToDelete);
     }
   };
 
   const handleBulkAddToQueue = () => {
     setActiveTab('whatsapp');
     showToast(`${selectedLeadIds.length} leads enviados para o disparador WhatsApp!`);
+  };
+
+  /** Opens WhatsApp Web, warning the user when the browser blocks the popup. */
+  const openWhatsAppWindow = (url: string): boolean => {
+    const opened = window.open(url, '_blank');
+    if (!opened) {
+      showToast(
+        'O navegador bloqueou a abertura do WhatsApp Web. Permita pop-ups para este site e tente novamente.',
+        'error'
+      );
+      return false;
+    }
+    return true;
   };
 
   const handleOpenWhatsAppDirect = (lead: Lead, customMsg?: string) => {
@@ -135,8 +175,8 @@ export default function App() {
       ? `https://web.whatsapp.com/send?phone=${phoneClean.startsWith('55') ? phoneClean : '55' + phoneClean}&text=${encodedText}`
       : `https://web.whatsapp.com`;
 
-    window.open(waUrl, '_blank');
-    handleUpdateLeadStatus(lead.id, 'contactado');
+    if (!openWhatsAppWindow(waUrl)) return;
+    void handleUpdateLeadStatus(lead.id, 'contactado');
   };
 
   const handleOpenWhatsAppWithText = (phone: string, text: string) => {
@@ -146,33 +186,29 @@ export default function App() {
       ? `https://web.whatsapp.com/send?phone=${phoneClean.startsWith('55') ? phoneClean : '55' + phoneClean}&text=${encodedText}`
       : `https://web.whatsapp.com`;
 
-    window.open(waUrl, '_blank');
+    openWhatsAppWindow(waUrl);
   };
 
-  const handleUpdateLeadNotes = (lead: Lead) => {
+  const handleUpdateLeadNotes = async (lead: Lead) => {
     const currentNotes = lead.notes || '';
     const newNotes = prompt(`Editar observações para ${lead.name}:`, currentNotes);
-    if (newNotes !== null) {
-      setLeads((prev) =>
-        prev.map((l) => (l.id === lead.id ? { ...l, notes: newNotes } : l))
-      );
-      fetch(`/api/leads/${lead.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ notes: newNotes })
-      }).catch(console.error);
-      showToast('Observações salvas.');
-    }
+    if (newNotes === null) return;
+
+    await withRollback(
+      (current) => current.map((l) => (l.id === lead.id ? { ...l, notes: newNotes } : l)),
+      () => putJson(`/api/leads/${lead.id}`, { notes: newNotes }),
+      'Observações salvas.',
+      'Erro ao salvar observações:'
+    );
   };
 
-  const handleAddManualLead = (newLead: Lead) => {
-    setLeads((prev) => [newLead, ...prev]);
-    fetch('/api/leads', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newLead)
-    }).catch(console.error);
-    showToast('Novo lead cadastrado com sucesso!');
+  const handleAddManualLead = async (newLead: Lead) => {
+    await withRollback(
+      (current) => [newLead, ...current],
+      () => postJson('/api/leads', newLead),
+      'Novo lead cadastrado com sucesso!',
+      'Erro ao cadastrar lead:'
+    );
   };
 
   const handleLeadsExtracted = (newLeads: Lead[]) => {
@@ -183,10 +219,18 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans antialiased selection:bg-emerald-500 selection:text-slate-950">
       {/* Toast Notification */}
-      {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-emerald-500 text-slate-950 font-extrabold text-xs px-4 py-3 rounded-2xl shadow-2xl flex items-center gap-2 animate-bounce">
-          <CheckCircle2 className="w-4 h-4 fill-slate-950 text-emerald-500" />
-          <span>{toastMessage}</span>
+      {toast && (
+        <div
+          className={`fixed bottom-6 right-6 z-50 max-w-sm font-extrabold text-xs px-4 py-3 rounded-2xl shadow-2xl flex items-start gap-2 ${
+            toast.variant === 'error' ? 'bg-red-500 text-slate-50' : 'bg-emerald-500 text-slate-950 animate-bounce'
+          }`}
+        >
+          {toast.variant === 'error' ? (
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 fill-slate-950 text-emerald-500 shrink-0 mt-0.5" />
+          )}
+          <span>{toast.message}</span>
         </div>
       )}
 

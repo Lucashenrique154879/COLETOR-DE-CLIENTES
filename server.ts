@@ -1,10 +1,10 @@
-import express from 'express';
+import express, { NextFunction, Request, RequestHandler, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { INITIAL_LEADS, INITIAL_TEMPLATES } from './src/data/initialData.js';
-import { Lead } from './src/types.js';
+import { AiLeadInsight, Lead } from './src/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,15 +18,60 @@ app.use(express.json({ limit: '10mb' }));
 let leadsStore: Lead[] = [...INITIAL_LEADS];
 let templatesStore = [...INITIAL_TEMPLATES];
 
+/** Error carrying the HTTP status that should be reported to the client. */
+class HttpError extends Error {
+  constructor(readonly status: number, message: string, readonly details?: string) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Forwards rejections from async handlers to the express error handler. */
+function asyncHandler(
+  handler: (req: Request, res: Response, next: NextFunction) => Promise<unknown>
+): RequestHandler {
+  return (req, res, next) => {
+    handler(req, res, next).catch(next);
+  };
+}
+
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+
+if (!GEMINI_API_KEY) {
+  console.warn(
+    '[LeadMap] GEMINI_API_KEY não configurada: endpoints de IA responderão 503 até a chave ser definida.'
+  );
+}
+
 // Initialize Gemini AI Client (Server-side)
 const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
+  apiKey: GEMINI_API_KEY,
   httpOptions: {
     headers: {
       'User-Agent': 'aistudio-build'
     }
   }
 });
+
+function requireGeminiKey(): void {
+  if (!GEMINI_API_KEY) {
+    throw new HttpError(503, 'Serviço de IA indisponível: GEMINI_API_KEY não configurada no servidor.');
+  }
+}
+
+/** Parses an optional numeric field, rejecting values that are present but not numeric. */
+function parseOptionalNumber(value: unknown, field: string, fallback: number): number {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed)) {
+    throw new HttpError(400, `Campo "${field}" deve ser numérico. Recebido: ${String(value)}`);
+  }
+  return parsed;
+}
 
 // Helper: Format Brazilian Phone
 function formatPhone(phone: string): string {
@@ -100,7 +145,11 @@ app.get('/api/leads', (req, res) => {
 app.post('/api/leads', (req, res) => {
   const body = req.body;
 
-  if (!body.name) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ error: 'Corpo da requisição deve ser um objeto JSON de lead.' });
+  }
+
+  if (!body.name || typeof body.name !== 'string' || !body.name.trim()) {
     return res.status(400).json({ error: 'Nome do estabelecimento é obrigatório' });
   }
 
@@ -122,8 +171,8 @@ app.post('/api/leads', (req, res) => {
     address: body.address || 'Endereço registrado no Google Maps',
     city: body.city || 'São Paulo',
     state: body.state || 'SP',
-    rating: typeof body.rating === 'number' ? body.rating : parseFloat(body.rating) || 4.7,
-    reviewCount: typeof body.reviewCount === 'number' ? body.reviewCount : parseInt(body.reviewCount) || 15,
+    rating: parseOptionalNumber(body.rating, 'rating', 4.7),
+    reviewCount: parseOptionalNumber(body.reviewCount, 'reviewCount', 15),
     website: body.website || '',
     hasWebsite: !!(body.website && body.website.trim().length > 3),
     mapUrl: body.mapUrl || '',
@@ -150,15 +199,35 @@ app.post('/api/leads', (req, res) => {
 
 // 4. Batch add leads
 app.post('/api/leads/batch', (req, res) => {
-  const { leads } = req.body;
+  const { leads } = req.body ?? {};
   if (!Array.isArray(leads)) {
     return res.status(400).json({ error: 'Formato inválido. Esperava array de leads.' });
   }
 
   let addedCount = 0;
   let updatedCount = 0;
+  const rejected: { index: number; reason: string }[] = [];
 
-  leads.forEach((item) => {
+  leads.forEach((item, index) => {
+    if (!item || typeof item !== 'object') {
+      rejected.push({ index, reason: 'Item não é um objeto de lead.' });
+      return;
+    }
+    if (!item.name || typeof item.name !== 'string' || !item.name.trim()) {
+      rejected.push({ index, reason: 'Nome do estabelecimento é obrigatório.' });
+      return;
+    }
+
+    let rating: number;
+    let reviewCount: number;
+    try {
+      rating = parseOptionalNumber(item.rating, 'rating', 4.5);
+      reviewCount = parseOptionalNumber(item.reviewCount, 'reviewCount', 20);
+    } catch (error) {
+      rejected.push({ index, reason: errorMessage(error) });
+      return;
+    }
+
     const rawPhone = (item.phone || '').replace(/\D/g, '');
     const existingIndex = leadsStore.findIndex(
       (l) => (rawPhone && l.rawPhone === rawPhone) || l.name.toLowerCase() === (item.name || '').toLowerCase()
@@ -173,8 +242,8 @@ app.post('/api/leads/batch', (req, res) => {
       address: item.address || 'Endereço no Google Maps',
       city: item.city || 'São Paulo',
       state: item.state || 'SP',
-      rating: parseFloat(item.rating) || 4.5,
-      reviewCount: parseInt(item.reviewCount) || 20,
+      rating,
+      reviewCount,
       website: item.website || '',
       hasWebsite: !!(item.website && item.website.trim().length > 3),
       mapUrl: item.mapUrl || '',
@@ -193,12 +262,28 @@ app.post('/api/leads/batch', (req, res) => {
     }
   });
 
-  res.json({ message: 'Lote processado', addedCount, updatedCount, totalInDb: leadsStore.length });
+  if (leads.length > 0 && rejected.length === leads.length) {
+    return res.status(400).json({ error: 'Nenhum lead do lote é válido.', rejected });
+  }
+
+  res.status(rejected.length > 0 ? 207 : 200).json({
+    message: 'Lote processado',
+    addedCount,
+    updatedCount,
+    rejectedCount: rejected.length,
+    rejected,
+    totalInDb: leadsStore.length
+  });
 });
 
 // 5. Update lead
 app.put('/api/leads/:id', (req, res) => {
   const { id } = req.params;
+
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return res.status(400).json({ error: 'Corpo da requisição deve ser um objeto com os campos a atualizar.' });
+  }
+
   const index = leadsStore.findIndex((l) => l.id === id);
 
   if (index === -1) {
@@ -229,7 +314,7 @@ app.delete('/api/leads/:id', (req, res) => {
 
 // 7. Bulk Delete
 app.post('/api/leads/bulk-delete', (req, res) => {
-  const { ids } = req.body;
+  const { ids } = req.body ?? {};
   if (!Array.isArray(ids)) {
     return res.status(400).json({ error: 'ids deve ser um array' });
   }
@@ -239,13 +324,16 @@ app.post('/api/leads/bulk-delete', (req, res) => {
 });
 
 // 8. Generate Gemini AI Personalized Message for WhatsApp
-app.post('/api/generate-message', async (req, res) => {
-  try {
-    const { lead, objective, tone, customInstructions } = req.body;
+app.post(
+  '/api/generate-message',
+  asyncHandler(async (req, res) => {
+    const { lead, objective, tone, customInstructions } = req.body ?? {};
 
     if (!lead || !lead.name) {
       return res.status(400).json({ error: 'Dados do lead incompletos.' });
     }
+
+    requireGeminiKey();
 
     const prompt = `
 Você é um especialista em vendas B2B e copywriting para WhatsApp em português do Brasil.
@@ -280,34 +368,82 @@ REGRAS OBRIGATÓRIAS DE ESTRUTURA PARA WHATSAPP:
 Retorne APENAS o texto da mensagem final pronto para copiar e enviar no WhatsApp Web. Não inclua explicações ou aspas em volta.
 `;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.6-flash',
-      contents: prompt
-    });
+    let response;
+    try {
+      response = await ai.models.generateContent({
+        model: 'gemini-3.6-flash',
+        contents: prompt
+      });
+    } catch (error) {
+      throw new HttpError(
+        502,
+        'Erro ao conectar com a inteligência artificial Gemini.',
+        errorMessage(error)
+      );
+    }
 
     const generatedText = response.text ? response.text.trim() : '';
+
+    if (!generatedText) {
+      throw new HttpError(502, 'A IA Gemini retornou uma resposta vazia. Tente novamente.');
+    }
 
     res.json({
       success: true,
       message: generatedText
     });
-  } catch (error: any) {
-    console.error('Erro ao gerar mensagem com Gemini:', error);
-    res.status(500).json({
-      error: 'Erro ao conectar com a inteligência artificial Gemini.',
-      details: error.message
-    });
+  })
+);
+
+/** Validates the shape the dashboard relies on before storing/returning an AI insight. */
+function parseInsight(raw: unknown): AiLeadInsight {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Resposta da IA não é um objeto JSON de análise.');
   }
-});
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.score !== 'number' || !Number.isFinite(candidate.score)) {
+    throw new Error('Resposta da IA sem campo numérico "score".');
+  }
+  if (!Array.isArray(candidate.keyPainPoints)) {
+    throw new Error('Resposta da IA sem lista "keyPainPoints".');
+  }
+  return raw as AiLeadInsight;
+}
+
+/** Local heuristic used when the AI analysis is unavailable. */
+function buildHeuristicInsight(lead: Partial<Lead>): AiLeadInsight {
+  return {
+    score: lead.hasWebsite ? 72 : 94,
+    opportunityType: lead.hasWebsite
+      ? 'Automação WhatsApp & Google Ads'
+      : 'Criação de Website Profissional & Atendimento Automático',
+    estimatedValue: lead.hasWebsite ? 'R$ 1.200 - R$ 2.500' : 'R$ 1.800 - R$ 3.500',
+    keyPainPoints: [
+      lead.hasWebsite
+        ? 'Site atual pode não ter captura direta via WhatsApp'
+        : 'Não tem site cadastrado no Google Maps',
+      'Grande volume de clientes locais buscando no Google sem conversão automática'
+    ],
+    pitchAngle:
+      'Destacar o potencial da excelente avaliação no Google Maps para gerar contatos diretos no WhatsApp',
+    recommendedNextStep: 'Enviar mensagem de apresentação com protótipo rápido',
+    followUpMessages: {
+      step1: `Olá equipe do ${lead.name}! Vi seu excelente perfil no Google Maps com nota ${lead.rating || 4.8} ⭐...`,
+      step2: `Oi! Passando rapidamente para saber se conseguiram ver a ideia de captação para o ${lead.name}?`,
+      step3: `Olá! Não quero insistir, mas adoraria te enviar um exemplo gratuito em 30 seg. Abraços!`
+    }
+  };
+}
 
 // 8.5 AI Lead Intelligence Analysis Endpoint
-app.post('/api/ai-lead-intelligence', async (req, res) => {
-  const { lead } = req.body || {};
-  if (!lead || !lead.name) {
-    return res.status(400).json({ error: 'Dados do lead são obrigatórios.' });
-  }
+app.post(
+  '/api/ai-lead-intelligence',
+  asyncHandler(async (req, res) => {
+    const { lead } = req.body ?? {};
+    if (!lead || !lead.name) {
+      return res.status(400).json({ error: 'Dados do lead são obrigatórios.' });
+    }
 
-  try {
     const prompt = `
 Você é um consultor estratégico de vendas B2B e especialista em Inteligência de Negócios Locais.
 Analise o seguinte lead extraído do Google Maps e calcule seu score comercial, oportunidade e sequência de mensagens:
@@ -341,56 +477,64 @@ Forneça a análise estritamente em formato JSON válido, sem trechos em markdow
 }
 `;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.6-flash',
-      contents: prompt
-    });
+    let insight: AiLeadInsight | null = null;
+    let degradedReason: string | null = GEMINI_API_KEY
+      ? null
+      : 'GEMINI_API_KEY não configurada no servidor.';
 
-    const rawText = response.text ? response.text.trim() : '';
-    // Strip ```json if needed
-    const cleanJson = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
-    const insight = JSON.parse(cleanJson);
+    if (GEMINI_API_KEY) {
+      try {
+        const response = await ai.models.generateContent({
+          model: 'gemini-3.6-flash',
+          contents: prompt
+        });
 
-    // Save to lead in store if exists
-    const leadInStore = leadsStore.find((l) => l.id === lead.id);
-    if (leadInStore) {
-      leadInStore.aiInsight = insight;
+        const rawText = response.text ? response.text.trim() : '';
+        // Strip ```json if needed
+        const cleanJson = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
+        if (!cleanJson) {
+          throw new Error('A IA Gemini retornou uma resposta vazia.');
+        }
+        insight = parseInsight(JSON.parse(cleanJson));
+      } catch (error) {
+        degradedReason = errorMessage(error);
+        console.error(
+          '[LeadMap] Análise de inteligência via Gemini falhou, usando heurística local:',
+          error
+        );
+      }
     }
 
-    res.json({ success: true, insight });
-  } catch (error: any) {
-    console.error('Erro na análise de inteligência do lead:', error);
-    // Fallback default insight if AI error
-    const fallbackInsight = {
-      score: lead.hasWebsite ? 72 : 94,
-      opportunityType: lead.hasWebsite ? 'Automação WhatsApp & Google Ads' : 'Criação de Website Profissional & Atendimento Automático',
-      estimatedValue: lead.hasWebsite ? 'R$ 1.200 - R$ 2.500' : 'R$ 1.800 - R$ 3.500',
-      keyPainPoints: [
-        lead.hasWebsite ? 'Site atual pode não ter captura direta via WhatsApp' : 'Não tem site cadastrado no Google Maps',
-        'Grande volume de clientes locais buscando no Google sem conversão automática'
-      ],
-      pitchAngle: 'Destacar o potencial da excelente avaliação no Google Maps para gerar contatos diretos no WhatsApp',
-      recommendedNextStep: 'Enviar mensagem de apresentação com protótipo rápido',
-      followUpMessages: {
-        step1: `Olá equipe do ${lead.name}! Vi seu excelente perfil no Google Maps com nota ${lead.rating || 4.8} ⭐...`,
-        step2: `Oi! Passando rapidamente para saber se conseguiram ver a ideia de captação para o ${lead.name}?`,
-        step3: `Olá! Não quero insistir, mas adoraria te enviar um exemplo gratuito em 30 seg. Abraços!`
+    if (insight) {
+      // Save to lead in store if exists
+      const leadInStore = leadsStore.find((l) => l.id === lead.id);
+      if (leadInStore) {
+        leadInStore.aiInsight = insight;
       }
-    };
-    res.json({ success: true, insight: fallbackInsight });
-  }
-});
+
+      return res.json({ success: true, insight, fallback: false });
+    }
+
+    res.json({
+      success: true,
+      insight: buildHeuristicInsight(lead),
+      fallback: true,
+      warning: `Análise gerada localmente porque a IA está indisponível: ${degradedReason}`
+    });
+  })
+);
 
 // 9. Simulator Endpoint for in-dashboard Google Maps Prospecting
 app.post('/api/simulate-scrape', (req, res) => {
-  const { query, city, quantity = 5 } = req.body;
+  const { query, city, quantity = 5 } = req.body ?? {};
 
-  if (!query) {
+  if (!query || typeof query !== 'string' || !query.trim()) {
     return res.status(400).json({ error: 'Termo de busca obrigatório (ex: Dentistas, Barbearias).' });
   }
 
   const targetCity = city || 'São Paulo';
-  const targetQty = Math.min(Math.max(parseInt(quantity) || 5, 1), 15);
+  const requestedQty = parseOptionalNumber(quantity, 'quantity', 5);
+  const targetQty = Math.min(Math.max(Math.trunc(requestedQty), 1), 15);
 
   const mockCategories: Record<string, string[]> = {
     dentista: ['Odontologia Clínica', 'Invisalign & Ortodontia', 'Implantes & Estética'],
@@ -469,6 +613,32 @@ app.post('/api/simulate-scrape', (req, res) => {
   });
 });
 
+// Unknown API routes must fail as JSON instead of falling through to the SPA
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: `Rota de API não encontrada: ${req.method} ${req.originalUrl}` });
+});
+
+// Centralized API error handler: every failure reaches the client as JSON
+const apiErrorHandler: express.ErrorRequestHandler = (err, req, res, next) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  if (err instanceof HttpError) {
+    console.error(`[LeadMap] ${req.method} ${req.originalUrl} -> ${err.status}: ${err.message}`, err.details ?? '');
+    return res.status(err.status).json({ error: err.message, details: err.details });
+  }
+
+  // Malformed JSON bodies rejected by express.json()
+  if (err instanceof SyntaxError && 'body' in err) {
+    console.error(`[LeadMap] ${req.method} ${req.originalUrl} -> 400: JSON inválido`, err.message);
+    return res.status(400).json({ error: 'Corpo da requisição não é JSON válido.', details: err.message });
+  }
+
+  console.error(`[LeadMap] Erro não tratado em ${req.method} ${req.originalUrl}:`, err);
+  res.status(500).json({ error: 'Erro interno do servidor.', details: errorMessage(err) });
+};
+
 // Vite Middleware for Development / Static serving for Production
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
@@ -480,14 +650,29 @@ async function startServer() {
   } else {
     const distPath = path.join(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    app.get('*', (req, res, next) => {
+      res.sendFile(path.join(distPath, 'index.html'), (error) => {
+        if (error) next(error);
+      });
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🚀 Servidor LeadMap rodando na porta ${PORT}`);
+  app.use(apiErrorHandler);
+
+  await new Promise<void>((resolve, reject) => {
+    const server = app.listen(PORT, '0.0.0.0', () => {
+      console.log(`🚀 Servidor LeadMap rodando na porta ${PORT}`);
+      resolve();
+    });
+    server.on('error', reject);
   });
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('[LeadMap] Promise rejeitada sem tratamento:', reason);
+});
+
+startServer().catch((error) => {
+  console.error('[LeadMap] Falha ao iniciar o servidor:', error);
+  process.exit(1);
+});

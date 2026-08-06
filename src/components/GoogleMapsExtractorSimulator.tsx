@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Lead } from '../types';
+import { errorMessage, postJson } from '../lib/api';
 import {
   Zap,
   Search,
@@ -43,29 +44,24 @@ export const GoogleMapsExtractorSimulator: React.FC<ExtractorSimulatorProps> = (
     setStatusMessage(`Extraindo números de WhatsApp, notas de avaliação e presença de site...`);
 
     try {
-      const resp = await fetch('/api/simulate-scrape', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query,
-          city,
-          quantity
-        })
+      const data = await postJson<{ extractedLeads?: Lead[] }>('/api/simulate-scrape', {
+        query,
+        city,
+        quantity
       });
 
-      const data = await resp.json();
-
-      if (resp.ok && data.extractedLeads) {
-        setProgress(100);
-        setStatusMessage(`✅ Sucesso! ${data.extractedLeads.length} leads adicionados ao CRM.`);
-        setLastExtracted(data.extractedLeads);
-        onLeadsExtracted(data.extractedLeads);
-      } else {
-        setStatusMessage('⚠️ Não foi possível extrair os leads.');
+      if (!Array.isArray(data.extractedLeads)) {
+        throw new Error('O servidor não retornou a lista de leads extraídos.');
       }
+
+      setProgress(100);
+      setStatusMessage(`✅ Sucesso! ${data.extractedLeads.length} leads adicionados ao CRM.`);
+      setLastExtracted(data.extractedLeads);
+      onLeadsExtracted(data.extractedLeads);
     } catch (err) {
       console.error('Erro na extração simulada:', err);
-      setStatusMessage('⚠️ Erro de comunicação com o servidor.');
+      setProgress(0);
+      setStatusMessage(`⚠️ Falha na extração: ${errorMessage(err)}`);
     } finally {
       setIsExtracting(false);
     }

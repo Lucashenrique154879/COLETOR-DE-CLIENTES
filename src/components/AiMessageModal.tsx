@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Lead } from '../types';
+import { copyTextToClipboard, errorMessage, postJson } from '../lib/api';
 import {
   Sparkles,
   X,
@@ -48,38 +49,37 @@ export const AiMessageModal: React.FC<AiMessageModalProps> = ({
     setError(null);
 
     try {
-      const resp = await fetch('/api/generate-message', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          lead,
-          objective,
-          tone,
-          customInstructions
-        })
+      const data = await postJson<{ message?: string }>('/api/generate-message', {
+        lead,
+        objective,
+        tone,
+        customInstructions
       });
 
-      const data = await resp.json();
-
-      if (resp.ok && data.message) {
-        setGeneratedMessage(data.message);
-        onSaveMessageToLead(lead.id, data.message);
-      } else {
-        setError(data.error || 'Não foi possível gerar a mensagem.');
+      if (!data.message) {
+        throw new Error('O servidor não retornou nenhuma mensagem.');
       }
-    } catch (err: any) {
+
+      setGeneratedMessage(data.message);
+      onSaveMessageToLead(lead.id, data.message);
+    } catch (err) {
       console.error('Erro na API de Mensagem IA:', err);
-      setError('Falha de conexão com o servidor de Inteligência Artificial.');
+      setError(errorMessage(err));
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (!generatedMessage) return;
-    navigator.clipboard.writeText(generatedMessage);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2500);
+    try {
+      await copyTextToClipboard(generatedMessage);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    } catch (err) {
+      console.error('Erro ao copiar mensagem:', err);
+      setError(`Não foi possível copiar a mensagem: ${errorMessage(err)}`);
+    }
   };
 
   const handleOpenWhatsApp = () => {

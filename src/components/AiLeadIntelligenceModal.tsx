@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Lead, AiLeadInsight } from '../types';
+import { copyTextToClipboard, errorMessage, postJson } from '../lib/api';
 import {
   Sparkles,
   X,
@@ -31,6 +32,8 @@ export const AiLeadIntelligenceModal: React.FC<AiLeadIntelligenceModalProps> = (
   const [insight, setInsight] = useState<AiLeadInsight | null>(null);
   const [activeStepTab, setActiveStepTab] = useState<'step1' | 'step2' | 'step3'>('step1');
   const [copiedText, setCopiedText] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
 
   useEffect(() => {
     if (lead) {
@@ -45,18 +48,25 @@ export const AiLeadIntelligenceModal: React.FC<AiLeadIntelligenceModalProps> = (
   const runAiAnalysis = async () => {
     if (!lead) return;
     setLoading(true);
+    setError(null);
+    setWarning(null);
     try {
-      const resp = await fetch('/api/ai-lead-intelligence', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ lead })
-      });
-      const data = await resp.json();
-      if (data.success && data.insight) {
-        setInsight(data.insight);
+      const data = await postJson<{ insight?: AiLeadInsight; fallback?: boolean; warning?: string }>(
+        '/api/ai-lead-intelligence',
+        { lead }
+      );
+
+      if (!data.insight) {
+        throw new Error('O servidor não retornou nenhuma análise para este lead.');
+      }
+
+      setInsight(data.insight);
+      if (data.fallback) {
+        setWarning(data.warning || 'Análise gerada localmente porque a IA está indisponível.');
       }
     } catch (err) {
       console.error('Erro ao analisar lead com IA:', err);
+      setError(errorMessage(err));
     } finally {
       setLoading(false);
     }
@@ -68,10 +78,15 @@ export const AiLeadIntelligenceModal: React.FC<AiLeadIntelligenceModalProps> = (
     insight?.followUpMessages?.[activeStepTab] ||
     `Olá equipe do ${lead.name}! Vi a ficha de vocês no Google Maps em ${lead.city}...`;
 
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedText(true);
-    setTimeout(() => setCopiedText(false), 2000);
+  const copyToClipboard = async (text: string) => {
+    try {
+      await copyTextToClipboard(text);
+      setCopiedText(true);
+      setTimeout(() => setCopiedText(false), 2000);
+    } catch (err) {
+      console.error('Erro ao copiar mensagem:', err);
+      setError(`Não foi possível copiar a mensagem: ${errorMessage(err)}`);
+    }
   };
 
   const getScoreColor = (score: number) => {
@@ -127,7 +142,37 @@ export const AiLeadIntelligenceModal: React.FC<AiLeadIntelligenceModalProps> = (
                 relevância em {lead.city}.
               </p>
             </div>
+          ) : error && !insight ? (
+            <div className="py-12 text-center space-y-4">
+              <div className="inline-flex p-4 rounded-full bg-red-500/10 border border-red-500/30 text-red-400">
+                <AlertCircle className="w-8 h-8" />
+              </div>
+              <h3 className="text-lg font-bold text-slate-200">Falha ao analisar este lead</h3>
+              <p className="text-xs text-red-300 max-w-md mx-auto break-words">{error}</p>
+              <button
+                onClick={runAiAnalysis}
+                className="bg-indigo-500 hover:bg-indigo-400 text-slate-950 px-4 py-2 rounded-xl text-xs font-bold"
+              >
+                Tentar novamente
+              </button>
+            </div>
           ) : insight ? (
+            <>
+              {(error || warning) && (
+                <div
+                  className={`p-3 rounded-2xl border text-xs font-semibold flex items-start gap-2 ${
+                    error
+                      ? 'bg-red-500/10 border-red-500/30 text-red-300'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                  }`}
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="break-words">{error || warning}</span>
+                </div>
+              )}
+            </>
+          ) : null}
+          {!loading && insight ? (
             <>
               {/* Overview Cards Grid */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
