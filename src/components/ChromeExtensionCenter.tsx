@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import JSZip from 'jszip';
-import { getChromeExtensionFiles, ChromeExtensionFile } from '../data/chromeExtensionFiles';
+import { getChromeExtensionFiles } from '../data/chromeExtensionFiles';
+import { getJson } from '../utils/api';
+import { useCopyToClipboard } from '../hooks/useCopyToClipboard';
 import {
   Puzzle,
   Download,
@@ -24,7 +26,7 @@ interface ChromeExtensionCenterProps {
 export const ChromeExtensionCenter: React.FC<ChromeExtensionCenterProps> = ({ backendUrl }) => {
   const extensionFiles = getChromeExtensionFiles(backendUrl);
   const [activeFile, setActiveFile] = useState<string>('manifest.json');
-  const [copiedFile, setCopiedFile] = useState<boolean>(false);
+  const [copiedFile, copyFileContent] = useCopyToClipboard();
   const [isZipping, setIsZipping] = useState<boolean>(false);
   const [pingStatus, setPingStatus] = useState<string | null>(null);
 
@@ -59,17 +61,13 @@ export const ChromeExtensionCenter: React.FC<ChromeExtensionCenterProps> = ({ ba
     }
   };
 
-  const handleCopyCode = () => {
-    navigator.clipboard.writeText(selectedFileData.content);
-    setCopiedFile(true);
-    setTimeout(() => setCopiedFile(false), 2000);
-  };
+  const handleCopyCode = () => copyFileContent(selectedFileData.content);
 
   const handleTestPing = async () => {
     setPingStatus('Testando conexão com o servidor...');
     try {
-      const res = await fetch('/api/health');
-      if (res.ok) {
+      const { ok } = await getJson('/api/health');
+      if (ok) {
         setPingStatus('✅ Conexão ativa! O backend está pronto para receber leads da Extensão Chrome.');
       } else {
         setPingStatus('⚠️ Erro ao responder ping.');

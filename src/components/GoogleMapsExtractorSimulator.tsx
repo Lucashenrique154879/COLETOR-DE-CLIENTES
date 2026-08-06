@@ -6,12 +6,10 @@ import {
   MapPin,
   RefreshCw,
   CheckCircle2,
-  Star,
-  Globe,
-  Phone,
-  Sparkles,
-  Sliders
+  Phone
 } from 'lucide-react';
+import { postJson } from '../utils/api';
+import { RatingBadge } from './ui/RatingBadge';
 
 interface ExtractorSimulatorProps {
   onLeadsExtracted: (newLeads: Lead[]) => void;
@@ -43,19 +41,13 @@ export const GoogleMapsExtractorSimulator: React.FC<ExtractorSimulatorProps> = (
     setStatusMessage(`Extraindo números de WhatsApp, notas de avaliação e presença de site...`);
 
     try {
-      const resp = await fetch('/api/simulate-scrape', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query,
-          city,
-          quantity
-        })
+      const { ok, data } = await postJson<{ extractedLeads?: Lead[] }>('/api/simulate-scrape', {
+        query,
+        city,
+        quantity
       });
 
-      const data = await resp.json();
-
-      if (resp.ok && data.extractedLeads) {
+      if (ok && data?.extractedLeads) {
         setProgress(100);
         setStatusMessage(`✅ Sucesso! ${data.extractedLeads.length} leads adicionados ao CRM.`);
         setLastExtracted(data.extractedLeads);
@@ -196,10 +188,11 @@ export const GoogleMapsExtractorSimulator: React.FC<ExtractorSimulatorProps> = (
                 <div className="font-bold text-slate-100">{lead.name}</div>
                 <div className="text-[11px] text-emerald-400 font-medium">{lead.category}</div>
                 <div className="flex items-center justify-between text-slate-400 text-[11px]">
-                  <span className="flex items-center gap-1 text-amber-400 font-bold">
-                    <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
-                    {lead.rating.toFixed(1)} ({lead.reviewCount})
-                  </span>
+                  <RatingBadge
+                    rating={lead.rating}
+                    reviewCount={lead.reviewCount}
+                    className="flex items-center gap-1 text-amber-400 font-bold"
+                  />
                   <span>{lead.city}</span>
                 </div>
                 <div className="font-mono text-slate-200 flex items-center gap-1.5">

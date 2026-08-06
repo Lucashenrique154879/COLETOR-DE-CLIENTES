@@ -1,21 +1,17 @@
 import React from 'react';
 import { Lead, LeadStatus } from '../types';
 import {
-  Star,
   Globe,
   MessageSquare,
   Sparkles,
   Phone,
   MapPin,
-  ChevronRight,
-  MoreVertical,
   AlertTriangle,
-  CheckCircle2,
-  XCircle,
-  Clock,
-  ArrowRight,
   Brain
 } from 'lucide-react';
+import { LEAD_STATUS_META } from '../constants/leadStatus';
+import { LeadStatusSelect } from './ui/LeadStatus';
+import { RatingBadge } from './ui/RatingBadge';
 
 interface LeadKanbanProps {
   leads: Lead[];
@@ -24,14 +20,6 @@ interface LeadKanbanProps {
   onSelectLeadForIntelligence?: (lead: Lead) => void;
   onOpenWhatsAppDirect: (lead: Lead) => void;
 }
-
-const COLUMNS: { id: LeadStatus; title: string; color: string; bg: string; border: string }[] = [
-  { id: 'novo', title: '📥 Novos Leads', color: 'text-blue-400', bg: 'bg-blue-500/10', border: 'border-blue-500/30' },
-  { id: 'contactado', title: '💬 Contactados', color: 'text-purple-400', bg: 'bg-purple-500/10', border: 'border-purple-500/30' },
-  { id: 'em_negociacao', title: '🤝 Em Negociação', color: 'text-amber-400', bg: 'bg-amber-500/10', border: 'border-amber-500/30' },
-  { id: 'fechado', title: '✅ Fechados 🎉', color: 'text-emerald-400', bg: 'bg-emerald-500/10', border: 'border-emerald-500/30' },
-  { id: 'nao_qualificado', title: '❌ Desqualificados', color: 'text-slate-400', bg: 'bg-slate-800/50', border: 'border-slate-700' }
-];
 
 export const LeadKanban: React.FC<LeadKanbanProps> = ({
   leads,
@@ -42,7 +30,7 @@ export const LeadKanban: React.FC<LeadKanbanProps> = ({
 }) => {
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-4 overflow-x-auto pb-6">
-      {COLUMNS.map((col) => {
+      {LEAD_STATUS_META.map((col) => {
         const columnLeads = leads.filter((l) => l.status === col.id);
 
         return (
@@ -51,11 +39,11 @@ export const LeadKanban: React.FC<LeadKanbanProps> = ({
             className="bg-slate-900/90 border border-slate-800 rounded-2xl flex flex-col h-[700px] shadow-lg overflow-hidden"
           >
             {/* Column Header */}
-            <div className={`p-3.5 border-b border-slate-800 flex items-center justify-between ${col.bg}`}>
-              <h3 className={`font-bold text-xs ${col.color} flex items-center gap-1.5`}>
-                {col.title}
+            <div className={`p-3.5 border-b border-slate-800 flex items-center justify-between ${col.kanbanBg}`}>
+              <h3 className={`font-bold text-xs ${col.text} flex items-center gap-1.5`}>
+                {col.kanbanTitle}
               </h3>
-              <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${col.border} ${col.color}`}>
+              <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${col.border} ${col.text}`}>
                 {columnLeads.length}
               </span>
             </div>
@@ -84,10 +72,11 @@ export const LeadKanban: React.FC<LeadKanbanProps> = ({
 
                     {/* Rating & Reviews */}
                     <div className="flex items-center justify-between text-[11px]">
-                      <span className="flex items-center gap-1 font-bold text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20 text-[10px]">
-                        <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
-                        {lead.rating.toFixed(1)} ({lead.reviewCount})
-                      </span>
+                      <RatingBadge
+                        rating={lead.rating}
+                        reviewCount={lead.reviewCount}
+                        className="flex items-center gap-1 font-bold text-amber-400 bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20 text-[10px]"
+                      />
                       <span className="text-slate-400 text-[10px] flex items-center gap-1">
                         <MapPin className="w-3 h-3 text-slate-500" />
                         {lead.city}
@@ -122,17 +111,12 @@ export const LeadKanban: React.FC<LeadKanbanProps> = ({
 
                     {/* Move Status Selector */}
                     <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-1">
-                      <select
+                      <LeadStatusSelect
                         value={lead.status}
-                        onChange={(e) => onUpdateLeadStatus(lead.id, e.target.value as LeadStatus)}
+                        onChange={(status) => onUpdateLeadStatus(lead.id, status)}
+                        variant="move"
                         className="bg-slate-900 border border-slate-800 text-[10px] text-slate-300 rounded px-1.5 py-1 focus:outline-none focus:border-emerald-500"
-                      >
-                        <option value="novo">Mover: Novo</option>
-                        <option value="contactado">Mover: Contactado</option>
-                        <option value="em_negociacao">Mover: Em Negociação</option>
-                        <option value="fechado">Mover: Fechado 🎉</option>
-                        <option value="nao_qualificado">Mover: Desqualificado</option>
-                      </select>
+                      />
 
                       <div className="flex items-center gap-1">
                         {onSelectLeadForIntelligence && (

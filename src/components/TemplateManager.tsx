@@ -10,6 +10,7 @@ import {
   Copy,
   Sparkles
 } from 'lucide-react';
+import { TEMPLATE_VARIABLES } from '../utils/template';
 
 interface TemplateManagerProps {
   templates: MessageTemplate[];
@@ -102,7 +103,13 @@ export const TemplateManager: React.FC<TemplateManagerProps> = ({
               className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs text-slate-200 focus:outline-none focus:border-emerald-500 font-sans leading-relaxed"
             />
             <p className="text-[11px] text-slate-500 mt-1">
-              Variáveis disponíveis: <code className="text-emerald-400 font-mono">{"{{nome}}"}</code>, <code className="text-emerald-400 font-mono">{"{{categoria}}"}</code>, <code className="text-emerald-400 font-mono">{"{{cidade}}"}</code>, <code className="text-emerald-400 font-mono">{"{{nota}}"}</code>, <code className="text-emerald-400 font-mono">{"{{avaliacoes}}"}</code>
+              Variáveis disponíveis:{' '}
+              {TEMPLATE_VARIABLES.map((variable, index) => (
+                <React.Fragment key={variable}>
+                  {index > 0 && ', '}
+                  <code className="text-emerald-400 font-mono">{`{{${variable}}}`}</code>
+                </React.Fragment>
+              ))}
             </p>
           </div>
 

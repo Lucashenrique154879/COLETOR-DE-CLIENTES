@@ -5,6 +5,8 @@ import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { INITIAL_LEADS, INITIAL_TEMPLATES } from './src/data/initialData.js';
 import { Lead } from './src/types.js';
+import { buildLead, findDuplicateLeadIndex } from './src/utils/lead.js';
+import { filterLeads, sortLeadsByCaptureDate } from './src/utils/leadFilters.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,20 +30,15 @@ const ai = new GoogleGenAI({
   }
 });
 
-// Helper: Format Brazilian Phone
-function formatPhone(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  if (!digits) return '';
-  if (digits.length === 11) {
-    return `+55 ${digits.substring(0, 2)} ${digits.substring(2, 7)}-${digits.substring(7)}`;
-  } else if (digits.length === 10) {
-    return `+55 ${digits.substring(0, 2)} ${digits.substring(2, 6)}-${digits.substring(6)}`;
-  } else if (digits.startsWith('55') && digits.length >= 12) {
-    const ddd = digits.substring(2, 4);
-    const num = digits.substring(4);
-    return `+55 ${ddd} ${num.length === 9 ? `${num.substring(0, 5)}-${num.substring(5)}` : `${num.substring(0, 4)}-${num.substring(4)}`}`;
-  }
-  return phone;
+const GEMINI_MODEL = 'gemini-3.6-flash';
+
+// Helper: run a prompt through Gemini and return the plain text answer
+async function generateGeminiText(prompt: string): Promise<string> {
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: prompt
+  });
+  return response.text ? response.text.trim() : '';
 }
 
 // API Routes
@@ -55,39 +52,16 @@ app.get('/api/health', (req, res) => {
 app.get('/api/leads', (req, res) => {
   const { search, status, category, city, hasWebsite } = req.query;
 
-  let filtered = [...leadsStore];
-
-  if (search) {
-    const term = String(search).toLowerCase();
-    filtered = filtered.filter(
-      (l) =>
-        l.name.toLowerCase().includes(term) ||
-        l.category.toLowerCase().includes(term) ||
-        l.phone.includes(term) ||
-        l.address.toLowerCase().includes(term) ||
-        l.city.toLowerCase().includes(term)
-    );
-  }
-
-  if (status && status !== 'todos') {
-    filtered = filtered.filter((l) => l.status === status);
-  }
-
-  if (category) {
-    filtered = filtered.filter((l) => l.category.toLowerCase() === String(category).toLowerCase());
-  }
-
-  if (city) {
-    filtered = filtered.filter((l) => l.city.toLowerCase().includes(String(city).toLowerCase()));
-  }
-
-  if (hasWebsite !== undefined && hasWebsite !== '') {
-    const boolVal = hasWebsite === 'true';
-    filtered = filtered.filter((l) => l.hasWebsite === boolVal);
-  }
-
-  // Sort by capturedAt descending
-  filtered.sort((a, b) => new Date(b.capturedAt).getTime() - new Date(a.capturedAt).getTime());
+  const filtered = sortLeadsByCaptureDate(
+    filterLeads(leadsStore, {
+      search: search ? String(search) : undefined,
+      status: status ? String(status) : undefined,
+      category: category ? String(category) : undefined,
+      city: city ? String(city) : undefined,
+      cityMatch: 'includes',
+      hasWebsite: hasWebsite === undefined || hasWebsite === '' ? undefined : hasWebsite === 'true'
+    })
+  );
 
   res.json({
     total: leadsStore.length,
@@ -104,34 +78,14 @@ app.post('/api/leads', (req, res) => {
     return res.status(400).json({ error: 'Nome do estabelecimento é obrigatório' });
   }
 
-  const rawPhone = (body.phone || '').replace(/\D/g, '');
-  
-  // Check duplicate
-  const existingIndex = leadsStore.findIndex(
-    (l) => (rawPhone && l.rawPhone === rawPhone) || (l.name.toLowerCase() === body.name.toLowerCase() && l.city === (body.city || ''))
-  );
+  const existingIndex = findDuplicateLeadIndex(leadsStore, body, { matchCity: true });
 
-  const formattedPhone = formatPhone(body.phone || '');
-
-  const newLead: Lead = {
-    id: body.id || `lead-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-    name: body.name,
-    category: body.category || 'Comércio Local',
-    phone: formattedPhone || body.phone || '',
-    rawPhone: rawPhone || body.rawPhone || '',
-    address: body.address || 'Endereço registrado no Google Maps',
-    city: body.city || 'São Paulo',
-    state: body.state || 'SP',
-    rating: typeof body.rating === 'number' ? body.rating : parseFloat(body.rating) || 4.7,
-    reviewCount: typeof body.reviewCount === 'number' ? body.reviewCount : parseInt(body.reviewCount) || 15,
-    website: body.website || '',
-    hasWebsite: !!(body.website && body.website.trim().length > 3),
-    mapUrl: body.mapUrl || '',
-    status: body.status || 'novo',
-    notes: body.notes || 'Capturado via Extensão Chrome',
-    capturedAt: new Date().toISOString(),
-    tags: body.tags || ['Google Maps']
-  };
+  const newLead = buildLead(body, {
+    address: 'Endereço registrado no Google Maps',
+    rating: 4.7,
+    reviewCount: 15,
+    notes: 'Capturado via Extensão Chrome'
+  });
 
   if (existingIndex >= 0) {
     // Update existing lead with new info
@@ -159,30 +113,12 @@ app.post('/api/leads/batch', (req, res) => {
   let updatedCount = 0;
 
   leads.forEach((item) => {
-    const rawPhone = (item.phone || '').replace(/\D/g, '');
-    const existingIndex = leadsStore.findIndex(
-      (l) => (rawPhone && l.rawPhone === rawPhone) || l.name.toLowerCase() === (item.name || '').toLowerCase()
-    );
+    const existingIndex = findDuplicateLeadIndex(leadsStore, item);
 
-    const leadObj: Lead = {
-      id: item.id || `lead-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
-      name: item.name,
-      category: item.category || 'Comércio Local',
-      phone: formatPhone(item.phone || ''),
-      rawPhone: rawPhone,
-      address: item.address || 'Endereço no Google Maps',
-      city: item.city || 'São Paulo',
-      state: item.state || 'SP',
-      rating: parseFloat(item.rating) || 4.5,
-      reviewCount: parseInt(item.reviewCount) || 20,
-      website: item.website || '',
-      hasWebsite: !!(item.website && item.website.trim().length > 3),
-      mapUrl: item.mapUrl || '',
-      status: 'novo',
-      notes: item.notes || 'Batch Import Google Maps',
-      capturedAt: new Date().toISOString(),
-      tags: ['Google Maps', 'Batch']
-    };
+    const leadObj = buildLead(
+      { ...item, status: 'novo', tags: ['Google Maps', 'Batch'] },
+      { notes: 'Batch Import Google Maps' }
+    );
 
     if (existingIndex >= 0) {
       leadsStore[existingIndex] = { ...leadsStore[existingIndex], ...leadObj, id: leadsStore[existingIndex].id };
@@ -280,12 +216,7 @@ REGRAS OBRIGATÓRIAS DE ESTRUTURA PARA WHATSAPP:
 Retorne APENAS o texto da mensagem final pronto para copiar e enviar no WhatsApp Web. Não inclua explicações ou aspas em volta.
 `;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.6-flash',
-      contents: prompt
-    });
-
-    const generatedText = response.text ? response.text.trim() : '';
+    const generatedText = await generateGeminiText(prompt);
 
     res.json({
       success: true,
@@ -341,12 +272,7 @@ Forneça a análise estritamente em formato JSON válido, sem trechos em markdow
 }
 `;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.6-flash',
-      contents: prompt
-    });
-
-    const rawText = response.text ? response.text.trim() : '';
+    const rawText = await generateGeminiText(prompt);
     // Strip ```json if needed
     const cleanJson = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
     const insight = JSON.parse(cleanJson);
@@ -434,29 +360,25 @@ app.post('/api/simulate-scrape', (req, res) => {
     const num = Math.floor(1000 + Math.random() * 9000);
     const num2 = Math.floor(1000 + Math.random() * 9000);
     const phone = `+55 ${ddd} 9${num}-${num2}`;
-    const rawPhone = `55${ddd}9${num}${num2}`;
     const hasWeb = Math.random() > 0.45; // 45% have no website (great for sales!)
     const nameStr = namesList[i % namesList.length] + (i > 6 ? ` ${i + 1}` : '');
 
-    const newLead: Lead = {
+    const newLead = buildLead({
       id: `lead-sim-${Date.now()}-${i}`,
       name: nameStr,
       category: subCategories[i % subCategories.length],
-      phone: phone,
-      rawPhone: rawPhone,
+      phone,
       address: `Rua Central, ${100 + i * 45} - Centro, ${targetCity}`,
       city: targetCity,
       state: ddd === '11' || ddd === '19' ? 'SP' : ddd === '21' ? 'RJ' : 'PR',
       rating: parseFloat((4.2 + Math.random() * 0.8).toFixed(1)),
       reviewCount: Math.floor(15 + Math.random() * 180),
       website: hasWeb ? `https://www.${nameStr.toLowerCase().replace(/[^a-z]/g, '')}.com.br` : '',
-      hasWebsite: hasWeb,
       mapUrl: `https://maps.google.com/?q=${encodeURIComponent(nameStr + ' ' + targetCity)}`,
       status: 'novo',
       notes: `Extratado via Simulador LeadMap para busca "${query} em ${targetCity}"`,
-      capturedAt: new Date().toISOString(),
       tags: [query, targetCity, hasWeb ? 'Com Site' : 'Sem Site']
-    };
+    });
 
     leadsStore.unshift(newLead);
     newScrapedLeads.push(newLead);

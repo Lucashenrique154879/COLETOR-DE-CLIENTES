@@ -12,7 +12,9 @@ import { ChromeExtensionCenter } from './components/ChromeExtensionCenter';
 import { TemplateManager } from './components/TemplateManager';
 import { NewLeadModal } from './components/NewLeadModal';
 import { AiLeadIntelligenceModal } from './components/AiLeadIntelligenceModal';
-import { CheckCircle2, MessageSquare, Sparkles, MapPin, Download } from 'lucide-react';
+import { deleteJson, getJson, postJson, putJson } from './utils/api';
+import { openWhatsAppWeb } from './utils/whatsapp';
+import { CheckCircle2 } from 'lucide-react';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<'crm' | 'kanban' | 'extractor' | 'whatsapp' | 'extension' | 'templates'>('crm');
@@ -33,17 +35,9 @@ export default function App() {
 
   const fetchLeads = async () => {
     try {
-      const resp = await fetch('/api/leads');
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.leads && Array.isArray(data.leads) && data.leads.length > 0) {
-          setLeads(data.leads);
-        } else {
-          setLeads(INITIAL_LEADS);
-        }
-      } else {
-        setLeads(INITIAL_LEADS);
-      }
+      const { ok, data } = await getJson<{ leads?: Lead[] }>('/api/leads');
+      const fetchedLeads = ok && data?.leads;
+      setLeads(Array.isArray(fetchedLeads) && fetchedLeads.length > 0 ? fetchedLeads : INITIAL_LEADS);
     } catch (err) {
       console.error('Falha ao carregar leads da API:', err);
       setLeads(INITIAL_LEADS);
@@ -55,47 +49,34 @@ export default function App() {
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  const handleUpdateLeadStatus = async (leadId: string, status: LeadStatus) => {
-    // Optimistic UI update
-    setLeads((prev) =>
-      prev.map((l) => (l.id === leadId ? { ...l, status, lastContactedAt: new Date().toISOString() } : l))
-    );
+  /** Optimistically applies changes to a lead and persists them on the API */
+  const patchLead = async (leadId: string, changes: Partial<Lead>, successToast: string) => {
+    setLeads((prev) => prev.map((l) => (l.id === leadId ? { ...l, ...changes } : l)));
 
     try {
-      await fetch(`/api/leads/${leadId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status, lastContactedAt: new Date().toISOString() })
-      });
-      showToast('Status do lead atualizado!');
+      await putJson(`/api/leads/${leadId}`, changes);
+      showToast(successToast);
     } catch (err) {
-      console.error('Erro ao atualizar status:', err);
+      console.error('Erro ao atualizar lead:', err);
     }
   };
 
-  const handleSaveMessageToLead = async (leadId: string, message: string) => {
-    setLeads((prev) =>
-      prev.map((l) => (l.id === leadId ? { ...l, customMessage: message } : l))
+  const handleUpdateLeadStatus = (leadId: string, status: LeadStatus) =>
+    patchLead(
+      leadId,
+      { status, lastContactedAt: new Date().toISOString() },
+      'Status do lead atualizado!'
     );
 
-    try {
-      await fetch(`/api/leads/${leadId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customMessage: message })
-      });
-      showToast('Mensagem salva no lead com sucesso!');
-    } catch (err) {
-      console.error('Erro ao salvar mensagem:', err);
-    }
-  };
+  const handleSaveMessageToLead = (leadId: string, message: string) =>
+    patchLead(leadId, { customMessage: message }, 'Mensagem salva no lead com sucesso!');
 
   const handleDeleteLead = async (leadId: string) => {
     setLeads((prev) => prev.filter((l) => l.id !== leadId));
     setSelectedLeadIds((prev) => prev.filter((id) => id !== leadId));
 
     try {
-      await fetch(`/api/leads/${leadId}`, { method: 'DELETE' });
+      await deleteJson(`/api/leads/${leadId}`);
       showToast('Lead removido!');
     } catch (err) {
       console.error('Erro ao excluir lead:', err);
@@ -110,11 +91,7 @@ export default function App() {
     setSelectedLeadIds([]);
 
     try {
-      await fetch('/api/leads/bulk-delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: idsToDelete })
-      });
+      await postJson('/api/leads/bulk-delete', { ids: idsToDelete });
       showToast(`${idsToDelete.length} leads excluídos.`);
     } catch (err) {
       console.error('Erro em exclusão em lote:', err);
@@ -127,51 +104,27 @@ export default function App() {
   };
 
   const handleOpenWhatsAppDirect = (lead: Lead, customMsg?: string) => {
-    const phoneClean = (lead.rawPhone || lead.phone || '').replace(/\D/g, '');
-    const messageToSend = customMsg || lead.customMessage || `Olá, falo com a equipe do ${lead.name}? Notei seu perfil no Google Maps...`;
+    const messageToSend =
+      customMsg || lead.customMessage || `Olá, falo com a equipe do ${lead.name}? Notei seu perfil no Google Maps...`;
 
-    const encodedText = encodeURIComponent(messageToSend);
-    const waUrl = phoneClean
-      ? `https://web.whatsapp.com/send?phone=${phoneClean.startsWith('55') ? phoneClean : '55' + phoneClean}&text=${encodedText}`
-      : `https://web.whatsapp.com`;
-
-    window.open(waUrl, '_blank');
+    openWhatsAppWeb(lead.rawPhone || lead.phone, messageToSend);
     handleUpdateLeadStatus(lead.id, 'contactado');
   };
 
   const handleOpenWhatsAppWithText = (phone: string, text: string) => {
-    const phoneClean = (phone || '').replace(/\D/g, '');
-    const encodedText = encodeURIComponent(text);
-    const waUrl = phoneClean
-      ? `https://web.whatsapp.com/send?phone=${phoneClean.startsWith('55') ? phoneClean : '55' + phoneClean}&text=${encodedText}`
-      : `https://web.whatsapp.com`;
-
-    window.open(waUrl, '_blank');
+    openWhatsAppWeb(phone, text);
   };
 
   const handleUpdateLeadNotes = (lead: Lead) => {
-    const currentNotes = lead.notes || '';
-    const newNotes = prompt(`Editar observações para ${lead.name}:`, currentNotes);
+    const newNotes = prompt(`Editar observações para ${lead.name}:`, lead.notes || '');
     if (newNotes !== null) {
-      setLeads((prev) =>
-        prev.map((l) => (l.id === lead.id ? { ...l, notes: newNotes } : l))
-      );
-      fetch(`/api/leads/${lead.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ notes: newNotes })
-      }).catch(console.error);
-      showToast('Observações salvas.');
+      patchLead(lead.id, { notes: newNotes }, 'Observações salvas.');
     }
   };
 
   const handleAddManualLead = (newLead: Lead) => {
     setLeads((prev) => [newLead, ...prev]);
-    fetch('/api/leads', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newLead)
-    }).catch(console.error);
+    postJson('/api/leads', newLead).catch(console.error);
     showToast('Novo lead cadastrado com sucesso!');
   };
 

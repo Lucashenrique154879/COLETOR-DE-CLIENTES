@@ -2,19 +2,12 @@ import React, { useState } from 'react';
 import { Lead, MessageTemplate } from '../types';
 import {
   MessageSquare,
-  Play,
-  Pause,
-  Clock,
   CheckCircle2,
-  AlertCircle,
-  Phone,
   Send,
-  Sparkles,
-  Sliders,
-  ExternalLink,
   RotateCcw,
   ListFilter
 } from 'lucide-react';
+import { formatTemplateMessage } from '../utils/template';
 
 interface WhatsAppDispatcherProps {
   leads: Lead[];
@@ -37,29 +30,22 @@ export const WhatsAppDispatcher: React.FC<WhatsAppDispatcherProps> = ({
   onOpenWhatsAppWithText
 }) => {
   const defaultTemplate = templates.find((t) => t.isDefault) || templates[0];
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(defaultTemplate ? defaultTemplate.id : '');
-  const [delaySeconds, setDelaySeconds] = useState<number>(15);
-  const [activeQueue, setActiveQueue] = useState<DispatchQueueItem[]>(() => {
-    // Default queue: new leads
-    return leads.map((l) => ({
-      lead: l,
-      customText: formatTemplateMessage(defaultTemplate?.content || '', l),
+
+  const buildQueue = (templateContent: string): DispatchQueueItem[] =>
+    leads.map((lead) => ({
+      lead,
+      customText: formatTemplateMessage(templateContent, lead),
       status: 'pending'
     }));
-  });
+
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(defaultTemplate ? defaultTemplate.id : '');
+  const [delaySeconds, setDelaySeconds] = useState<number>(15);
+  const [activeQueue, setActiveQueue] = useState<DispatchQueueItem[]>(() =>
+    buildQueue(defaultTemplate?.content || '')
+  );
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [currentIndex, setCurrentIndex] = useState<number>(0);
-
-  function formatTemplateMessage(tpl: string, lead: Lead): string {
-    return tpl
-      .replace(/\{\{nome\}\}/g, lead.name)
-      .replace(/\{\{categoria\}\}/g, lead.category)
-      .replace(/\{\{cidade\}\}/g, lead.city || 'sua região')
-      .replace(/\{\{nota\}\}/g, lead.rating ? lead.rating.toString() : '4.8')
-      .replace(/\{\{avaliacoes\}\}/g, lead.reviewCount ? lead.reviewCount.toString() : '20')
-      .replace(/\{\{site\}\}/g, lead.website || 'Sem site oficial');
-  }
 
   const handleTemplateChange = (tplId: string) => {
     setSelectedTemplateId(tplId);
@@ -96,13 +82,7 @@ export const WhatsAppDispatcher: React.FC<WhatsAppDispatcherProps> = ({
     setIsRunning(false);
     setCurrentIndex(0);
     const currentTpl = templates.find((t) => t.id === selectedTemplateId) || templates[0];
-    setActiveQueue(
-      leads.map((l) => ({
-        lead: l,
-        customText: formatTemplateMessage(currentTpl?.content || '', l),
-        status: 'pending'
-      }))
-    );
+    setActiveQueue(buildQueue(currentTpl?.content || ''));
   };
 
   return (
