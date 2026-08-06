@@ -161,7 +161,8 @@ export function getChromeExtensionFiles(backendUrl: string): ChromeExtensionFile
         if (dot) dot.className = 'leadmap-dot red';
         if (text) text.innerText = 'Erro Backend';
       }
-    } catch {
+    } catch (err) {
+      console.error('LeadMap: falha ao verificar saúde do backend:', err);
       if (dot) dot.className = 'leadmap-dot red';
       if (text) text.innerText = 'Desconectado';
     }
@@ -199,21 +200,41 @@ export function getChromeExtensionFiles(backendUrl: string): ChromeExtensionFile
 
     let extractedBatch = [];
 
-    if (CONFIG.isGoogleMaps) {
-      extractedBatch = await extractFromGoogleMaps();
-    } else {
-      extractedBatch = await extractFromGoogleSearch();
+    try {
+      if (CONFIG.isGoogleMaps) {
+        extractedBatch = await extractFromGoogleMaps();
+      } else {
+        extractedBatch = await extractFromGoogleSearch();
+      }
+    } catch (err) {
+      console.error('LeadMap Extract Error:', err);
+      updateStatus('⚠️ Falha ao ler a página: ' + (err && err.message ? err.message : err));
+      return;
     }
 
-    if (extractedBatch.length > 0) {
-      let sentSuccess = 0;
-      for (let lead of extractedBatch) {
-        const ok = await sendLeadToDashboard(lead);
-        if (ok) sentSuccess++;
-      }
-      updateStatus(\`✅ \${sentSuccess} novos contatos enviados para o Painel CRM!\`);
-    } else {
+    if (extractedBatch.length === 0) {
       updateStatus('Nenhum novo lead com telefone encontrado na área visível.');
+      return;
+    }
+
+    let sentSuccess = 0;
+    let lastError = '';
+    for (let lead of extractedBatch) {
+      const result = await sendLeadToDashboard(lead);
+      if (result.ok) {
+        sentSuccess++;
+      } else {
+        lastError = result.error;
+      }
+    }
+
+    const failed = extractedBatch.length - sentSuccess;
+    if (failed > 0) {
+      updateStatus(
+        \`⚠️ \${sentSuccess} enviados, \${failed} falharam. Último erro: \${lastError}\`
+      );
+    } else {
+      updateStatus(\`✅ \${sentSuccess} novos contatos enviados para o Painel CRM!\`);
     }
   }
 
@@ -376,29 +397,44 @@ export function getChromeExtensionFiles(backendUrl: string): ChromeExtensionFile
   }
 
   async function sendLeadToDashboard(lead) {
+    let resp;
     try {
-      const resp = await fetch(\`\${CONFIG.backendUrl}/api/leads\`, {
+      resp = await fetch(\`\${CONFIG.backendUrl}/api/leads\`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(lead)
       });
-
-      if (resp.ok) {
-        CONFIG.extractedCount++;
-        const counter = document.getElementById('leadmap-counter');
-        if (counter) counter.innerText = CONFIG.extractedCount;
-
-        // Chrome extension badge signal
-        if (window.chrome && chrome.runtime) {
-          chrome.runtime.sendMessage({ action: 'leadCaptured', leadName: lead.name });
-        }
-        return true;
-      }
-      return false;
     } catch (err) {
-      console.error('LeadMap Send Error:', err);
-      return false;
+      console.error('LeadMap Send Error (rede):', err);
+      return { ok: false, error: 'falha de rede com o backend' };
     }
+
+    if (!resp.ok) {
+      let detail = 'HTTP ' + resp.status;
+      try {
+        const body = await resp.json();
+        if (body && body.error) detail = body.error;
+      } catch (err) {
+        console.error('LeadMap Send Error (resposta inválida):', err);
+      }
+      console.error('LeadMap Send Error:', detail, lead && lead.name);
+      return { ok: false, error: detail };
+    }
+
+    CONFIG.extractedCount++;
+    const counter = document.getElementById('leadmap-counter');
+    if (counter) counter.innerText = CONFIG.extractedCount;
+
+    // Chrome extension badge signal
+    if (window.chrome && chrome.runtime) {
+      try {
+        chrome.runtime.sendMessage({ action: 'leadCaptured', leadName: lead.name });
+      } catch (err) {
+        console.error('LeadMap: falha ao notificar o service worker:', err);
+      }
+    }
+
+    return { ok: true, error: '' };
   }
 
   function updateStatus(msg) {

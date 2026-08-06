@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import JSZip from 'jszip';
 import { getChromeExtensionFiles, ChromeExtensionFile } from '../data/chromeExtensionFiles';
+import { apiRequest, copyTextToClipboard, errorMessage } from '../lib/api';
 import {
   Puzzle,
   Download,
@@ -27,11 +28,13 @@ export const ChromeExtensionCenter: React.FC<ChromeExtensionCenterProps> = ({ ba
   const [copiedFile, setCopiedFile] = useState<boolean>(false);
   const [isZipping, setIsZipping] = useState<boolean>(false);
   const [pingStatus, setPingStatus] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const selectedFileData = extensionFiles.find((f) => f.name === activeFile) || extensionFiles[0];
 
   const handleDownloadZip = async () => {
     setIsZipping(true);
+    setActionError(null);
     try {
       const zip = new JSZip();
 
@@ -54,28 +57,32 @@ export const ChromeExtensionCenter: React.FC<ChromeExtensionCenterProps> = ({ ba
       URL.revokeObjectURL(url);
     } catch (err) {
       console.error('Erro ao gerar ZIP:', err);
+      setActionError(`Não foi possível gerar o arquivo .zip da extensão: ${errorMessage(err)}`);
     } finally {
       setIsZipping(false);
     }
   };
 
-  const handleCopyCode = () => {
-    navigator.clipboard.writeText(selectedFileData.content);
-    setCopiedFile(true);
-    setTimeout(() => setCopiedFile(false), 2000);
+  const handleCopyCode = async () => {
+    setActionError(null);
+    try {
+      await copyTextToClipboard(selectedFileData.content);
+      setCopiedFile(true);
+      setTimeout(() => setCopiedFile(false), 2000);
+    } catch (err) {
+      console.error('Erro ao copiar código da extensão:', err);
+      setActionError(`Não foi possível copiar o código: ${errorMessage(err)}`);
+    }
   };
 
   const handleTestPing = async () => {
     setPingStatus('Testando conexão com o servidor...');
     try {
-      const res = await fetch('/api/health');
-      if (res.ok) {
-        setPingStatus('✅ Conexão ativa! O backend está pronto para receber leads da Extensão Chrome.');
-      } else {
-        setPingStatus('⚠️ Erro ao responder ping.');
-      }
+      await apiRequest('/api/health');
+      setPingStatus('✅ Conexão ativa! O backend está pronto para receber leads da Extensão Chrome.');
     } catch (err) {
-      setPingStatus('⚠️ Falha de rede ao pugar backend.');
+      console.error('Falha no ping ao backend:', err);
+      setPingStatus(`⚠️ Falha ao contatar o backend: ${errorMessage(err)}`);
     }
   };
 
@@ -99,6 +106,12 @@ export const ChromeExtensionCenter: React.FC<ChromeExtensionCenterProps> = ({ ba
             </p>
           </div>
         </div>
+
+        {actionError && (
+          <div className="w-full md:w-auto bg-red-500/10 border border-red-500/30 text-red-300 text-xs font-semibold px-4 py-3 rounded-2xl break-words">
+            {actionError}
+          </div>
+        )}
 
         <div className="flex flex-col sm:flex-row items-stretch gap-3 w-full md:w-auto">
           <button
