@@ -2,22 +2,21 @@ import React, { useState, useMemo } from 'react';
 import { Lead, LeadStatus } from '../types';
 import {
   Search,
-  Filter,
-  Star,
   Globe,
   MessageSquare,
   Sparkles,
   Phone,
-  MapPin,
   Trash2,
   Edit3,
   ExternalLink,
   CheckSquare,
   Square,
-  ChevronDown,
   Tag,
   AlertTriangle
 } from 'lucide-react';
+import { ALL_OPTION, filterLeads, uniqueSortedValues } from '../utils/leadFilters';
+import { LeadStatusFilterSelect, LeadStatusSelect } from './ui/LeadStatus';
+import { RatingBadge } from './ui/RatingBadge';
 
 interface LeadTableProps {
   leads: Lead[];
@@ -49,56 +48,24 @@ export const LeadTable: React.FC<LeadTableProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('');
   const [selectedCity, setSelectedCity] = useState('');
-  const [selectedStatus, setSelectedStatus] = useState<string>('todos');
-  const [websiteFilter, setWebsiteFilter] = useState<string>('todos');
+  const [selectedStatus, setSelectedStatus] = useState<string>(ALL_OPTION);
+  const [websiteFilter, setWebsiteFilter] = useState<string>(ALL_OPTION);
 
   // Extract unique categories and cities
-  const categories = useMemo(() => {
-    const set = new Set<string>();
-    leads.forEach((l) => {
-      if (l.category) set.add(l.category);
-    });
-    return Array.from(set).sort();
-  }, [leads]);
+  const categories = useMemo(() => uniqueSortedValues(leads, (l) => l.category), [leads]);
+  const cities = useMemo(() => uniqueSortedValues(leads, (l) => l.city), [leads]);
 
-  const cities = useMemo(() => {
-    const set = new Set<string>();
-    leads.forEach((l) => {
-      if (l.city) set.add(l.city);
-    });
-    return Array.from(set).sort();
-  }, [leads]);
-
-  // Filtered leads
-  const filteredLeads = useMemo(() => {
-    return leads.filter((lead) => {
-      // Search
-      const matchesSearch =
-        !searchTerm ||
-        lead.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        lead.category.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        lead.phone.includes(searchTerm) ||
-        lead.city.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        lead.address.toLowerCase().includes(searchTerm.toLowerCase());
-
-      // Category
-      const matchesCategory = !selectedCategory || lead.category.toLowerCase() === selectedCategory.toLowerCase();
-
-      // City
-      const matchesCity = !selectedCity || lead.city.toLowerCase() === selectedCity.toLowerCase();
-
-      // Status
-      const matchesStatus = selectedStatus === 'todos' || lead.status === selectedStatus;
-
-      // Website
-      const matchesWebsite =
-        websiteFilter === 'todos' ||
-        (websiteFilter === 'sem_site' && !lead.hasWebsite) ||
-        (websiteFilter === 'com_site' && lead.hasWebsite);
-
-      return matchesSearch && matchesCategory && matchesCity && matchesStatus && matchesWebsite;
-    });
-  }, [leads, searchTerm, selectedCategory, selectedCity, selectedStatus, websiteFilter]);
+  const filteredLeads = useMemo(
+    () =>
+      filterLeads(leads, {
+        search: searchTerm,
+        category: selectedCategory,
+        city: selectedCity,
+        status: selectedStatus,
+        hasWebsite: websiteFilter === ALL_OPTION ? undefined : websiteFilter === 'com_site'
+      }),
+    [leads, searchTerm, selectedCategory, selectedCity, selectedStatus, websiteFilter]
+  );
 
   const isAllSelected = filteredLeads.length > 0 && selectedLeadIds.length === filteredLeads.length;
 
@@ -112,23 +79,6 @@ export const LeadTable: React.FC<LeadTableProps> = ({
 
   const toggleSelectRow = (id: string) => {
     setSelectedLeadIds((prev) => (prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]));
-  };
-
-  const getStatusBadge = (status: LeadStatus) => {
-    switch (status) {
-      case 'novo':
-        return <span className="bg-blue-500/10 text-blue-400 border border-blue-500/30 text-[11px] font-semibold px-2.5 py-1 rounded-lg">Novo Lead</span>;
-      case 'contactado':
-        return <span className="bg-purple-500/10 text-purple-400 border border-purple-500/30 text-[11px] font-semibold px-2.5 py-1 rounded-lg">Contactado</span>;
-      case 'em_negociacao':
-        return <span className="bg-amber-500/10 text-amber-400 border border-amber-500/30 text-[11px] font-semibold px-2.5 py-1 rounded-lg">Em Negociação</span>;
-      case 'fechado':
-        return <span className="bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-[11px] font-semibold px-2.5 py-1 rounded-lg">Cliente Fechado 🎉</span>;
-      case 'nao_qualificado':
-        return <span className="bg-slate-800 text-slate-400 border border-slate-700 text-[11px] font-semibold px-2.5 py-1 rounded-lg">Não Qualificado</span>;
-      default:
-        return null;
-    }
   };
 
   return (
@@ -184,24 +134,17 @@ export const LeadTable: React.FC<LeadTableProps> = ({
               onChange={(e) => setWebsiteFilter(e.target.value)}
               className="bg-slate-950 border border-slate-800 text-slate-300 text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-emerald-500 font-medium"
             >
-              <option value="todos">Site: Todos</option>
+              <option value={ALL_OPTION}>Site: Todos</option>
               <option value="sem_site">⚡ Apenas Sem Site (Oportunidades)</option>
               <option value="com_site">Com Site Oficial</option>
             </select>
 
             {/* Lead Status Filter */}
-            <select
+            <LeadStatusFilterSelect
               value={selectedStatus}
-              onChange={(e) => setSelectedStatus(e.target.value)}
+              onChange={setSelectedStatus}
               className="bg-slate-950 border border-slate-800 text-slate-300 text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-emerald-500 font-medium"
-            >
-              <option value="todos">Status: Todos</option>
-              <option value="novo">Novos Leads</option>
-              <option value="contactado">Contactados</option>
-              <option value="em_negociacao">Em Negociação</option>
-              <option value="fechado">Fechados</option>
-              <option value="nao_qualificado">Não Qualificados</option>
-            </select>
+            />
           </div>
         </div>
 
@@ -308,10 +251,11 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                     {/* Rating & Reviews */}
                     <td className="p-3.5">
                       <div className="flex items-center gap-1.5">
-                        <span className="font-black text-amber-400 text-xs flex items-center gap-1 bg-amber-500/10 px-2 py-0.5 rounded-md border border-amber-500/20">
-                          <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
-                          {lead.rating.toFixed(1)}
-                        </span>
+                        <RatingBadge
+                          rating={lead.rating}
+                          reviewCountSlot="none"
+                          className="font-black text-amber-400 text-xs flex items-center gap-1 bg-amber-500/10 px-2 py-0.5 rounded-md border border-amber-500/20"
+                        />
                         <span className="text-[11px] text-slate-400">
                           ({lead.reviewCount} avaliações)
                         </span>
@@ -360,17 +304,11 @@ export const LeadTable: React.FC<LeadTableProps> = ({
                     {/* Status Selector */}
                     <td className="p-3.5">
                       <div className="relative group inline-block">
-                        <select
+                        <LeadStatusSelect
                           value={lead.status}
-                          onChange={(e) => onUpdateLeadStatus(lead.id, e.target.value as LeadStatus)}
+                          onChange={(status) => onUpdateLeadStatus(lead.id, status)}
                           className="bg-slate-950 border border-slate-800 text-slate-200 text-xs rounded-lg px-2.5 py-1 focus:outline-none focus:border-emerald-500 cursor-pointer font-medium"
-                        >
-                          <option value="novo">🔵 Novo Lead</option>
-                          <option value="contactado">🟣 Contactado</option>
-                          <option value="em_negociacao">🟡 Em Negociação</option>
-                          <option value="fechado">🟢 Fechado 🎉</option>
-                          <option value="nao_qualificado">⚪ Não Qualificado</option>
-                        </select>
+                        />
                       </div>
                     </td>
 
